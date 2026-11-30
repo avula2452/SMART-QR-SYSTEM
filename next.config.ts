@@ -1,6 +1,7 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
+  distDir: 'dist',
   allowedDevOrigins: [
     '**.run.app',
     '**.google.com',
