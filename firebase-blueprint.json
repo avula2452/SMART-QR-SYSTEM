@@ -1,0 +1,334 @@
+{
+  "entities": {
+    "Table": {
+      "title": "Table",
+      "description": "Physical dining table with a scannable QR slug in the canteen.",
+      "type": "object",
+      "properties": {
+        "tableNumber": {
+          "type": "integer",
+          "description": "Display number of the dining table (1 to 100)."
+        },
+        "qrSlug": {
+          "type": "string",
+          "description": "URL-safe unique table slug used in QR links.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether guests can place orders from this table QR."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last table update."
+        }
+      },
+      "required": ["tableNumber", "qrSlug", "isActive", "updatedAt"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Dish or beverage available for ordering in the canteen menu.",
+      "type": "object",
+      "properties": {
+        "itemNumber": {
+          "type": "integer",
+          "description": "Numeric ordering and display index for the dish."
+        },
+        "name": {
+          "type": "string",
+          "description": "Dish display name.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Short appetizing description of ingredients and accompaniments.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "price": {
+          "type": "number",
+          "description": "Unit price in Indian Rupees (INR)."
+        },
+        "category": {
+          "type": "string",
+          "description": "Menu section category.",
+          "enum": ["Starters", "Mains", "Beverages", "Desserts"]
+        },
+        "isVeg": {
+          "type": "boolean",
+          "description": "True for vegetarian dishes, false for non-vegetarian."
+        },
+        "isAvailable": {
+          "type": "boolean",
+          "description": "Stock availability flag controlled by canteen manager."
+        },
+        "prepTimeMins": {
+          "type": "integer",
+          "description": "Estimated kitchen preparation time in minutes."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last menu item update."
+        }
+      },
+      "required": [
+        "itemNumber",
+        "name",
+        "description",
+        "price",
+        "category",
+        "isVeg",
+        "isAvailable",
+        "prepTimeMins",
+        "updatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer table order ticket tracked across guest menu, kitchen KDS, and manager dashboard.",
+      "type": "object",
+      "properties": {
+        "orderNumber": {
+          "type": "string",
+          "description": "Human-readable kitchen ticket number (e.g. ORD-101).",
+          "minLength": 5,
+          "maxLength": 20,
+          "pattern": "^ORD-[0-9]+$"
+        },
+        "tableId": {
+          "type": "string",
+          "description": "Document ID of the dining table in /tables.",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tableNumber": {
+          "type": "integer",
+          "description": "Numeric dining table number."
+        },
+        "tableSlug": {
+          "type": "string",
+          "description": "QR slug of the dining table.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the guest who placed the order.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Optional guest display name for table callout.",
+          "maxLength": 80
+        },
+        "specialNotes": {
+          "type": "string",
+          "description": "Optional kitchen preparation instructions.",
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "description": "Current kitchen lifecycle stage.",
+          "enum": ["PENDING", "PREPARING", "READY", "SERVED", "CANCELLED"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "description": "UPI payment confirmation status.",
+          "enum": ["UNPAID", "PAID"]
+        },
+        "totalAmount": {
+          "type": "number",
+          "description": "Total order payable amount in INR."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Total number of distinct line items in the order."
+        },
+        "itemSummary": {
+          "type": "string",
+          "description": "Compact summary of ordered dishes for ticket display.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was placed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest status or payment change."
+        }
+      },
+      "required": [
+        "orderNumber",
+        "tableId",
+        "tableNumber",
+        "tableSlug",
+        "customerUid",
+        "status",
+        "paymentStatus",
+        "totalAmount",
+        "itemCount",
+        "itemSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderItem": {
+      "title": "OrderItem",
+      "description": "Individual dish line item belonging to an order subcollection.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "description": "Parent order document ID.",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the parent order owner.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "menuItemId": {
+          "type": "string",
+          "description": "Document ID of the ordered dish in /menuItems.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "menuItemName": {
+          "type": "string",
+          "description": "Snapshot of the dish name at order time.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "isVeg": {
+          "type": "boolean",
+          "description": "Dietary indicator snapshot at order time."
+        },
+        "category": {
+          "type": "string",
+          "description": "Menu category snapshot at order time.",
+          "enum": ["Starters", "Mains", "Beverages", "Desserts"]
+        },
+        "quantity": {
+          "type": "integer",
+          "description": "Number of units ordered (1 to 50)."
+        },
+        "priceAtOrder": {
+          "type": "number",
+          "description": "Unit price in INR at order time."
+        }
+      },
+      "required": [
+        "orderId",
+        "customerUid",
+        "menuItemId",
+        "menuItemName",
+        "isVeg",
+        "category",
+        "quantity",
+        "priceAtOrder"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile synchronized from Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address.",
+          "maxLength": 120
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted canteen manager/kitchen staff allowlist entry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the authorized admin.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Admin email address.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/Table" },
+      "description": "Canteen dining tables and QR slugs."
+    },
+    "/menuItems/{menuItemId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Canteen dishes with live stock availability and pricing."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer table orders tracked across guest UI, kitchen KDS, and manager dashboard."
+    },
+    "/orders/{orderId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/OrderItem" },
+      "description": "Line items belonging to an order."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated to each user or admins."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-managed admin allowlist documents."
+    }
+  }
+}

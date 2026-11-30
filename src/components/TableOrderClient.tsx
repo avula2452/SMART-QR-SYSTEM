@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  LogIn,
   Minus,
   Plus,
   Search,
@@ -18,20 +19,30 @@ import {
   Utensils,
   X,
 } from 'lucide-react';
-import type { MenuItemDTO, OrderDTO, TableInfo } from '@/types/canteen';
+import type { MenuItemDTO, OrderDTO, OrderItemDTO, TableInfo } from '@/types/canteen';
 import {
+  BLUEPRINT_LIMITS,
   MENU_CATEGORIES,
   buildUpiPaymentUri,
   formatINR,
   getCategoryImage,
 } from '@/lib/order-logic';
-import { apiJson } from '@/lib/api-client';
+import {
+  SEED_MENU_ITEMS,
+  SEED_TABLES,
+  fetchOrderItems,
+  markOrderPaidInFirestore,
+  placeOrderInFirestore,
+  subscribeAllOrders,
+  subscribeCustomerOrders,
+  subscribeMenuItems,
+  subscribeTables,
+} from '@/lib/firestore-canteen';
 import { VegMark } from '@/components/VegMark';
+import { useFirebaseAuth } from '@/components/FirebaseProvider';
 
 interface TableOrderClientProps {
-  table: TableInfo;
-  initialMenu: MenuItemDTO[];
-  initialOrders: OrderDTO[];
+  tableSlug: string;
 }
 
 const PROGRESS_STEPS = [
@@ -43,48 +54,59 @@ const PROGRESS_STEPS = [
 
 const MERCHANT_UPI_ID = 'tadkaandtable@okicici';
 
-export function TableOrderClient({
-  table,
-  initialMenu,
-  initialOrders,
-}: TableOrderClientProps) {
-  const [menu, setMenu] = useState<MenuItemDTO[]>(initialMenu);
-  const [orders, setOrders] = useState<OrderDTO[]>(initialOrders);
+export function TableOrderClient({ tableSlug }: TableOrderClientProps) {
+  const { user, authReady, isAdmin, signingIn, authError, signInWithGoogle } =
+    useFirebaseAuth();
+
+  const fallbackTable = useMemo(
+    () => SEED_TABLES.find((t) => t.qrSlug === tableSlug) ?? null,
+    [tableSlug]
+  );
+
+  const [table, setTable] = useState<TableInfo | null>(fallbackTable);
+  const [tableResolved, setTableResolved] = useState<boolean>(
+    Boolean(fallbackTable)
+  );
+  const [menu, setMenu] = useState<MenuItemDTO[]>(SEED_MENU_ITEMS);
+  const [hasLiveCatalog, setHasLiveCatalog] = useState<boolean>(false);
+  const [orders, setOrders] = useState<OrderDTO[]>([]);
+  const [itemsByOrderId, setItemsByOrderId] = useState<
+    Record<string, OrderItemDTO[]>
+  >({});
+
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [dietFilter, setDietFilter] = useState<'all' | 'veg' | 'non-veg'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [cart, setCart] = useState<Record<number, number>>({});
+  const [cart, setCart] = useState<Record<string, number>>({});
   const [isCartOpen, setIsCartOpen] = useState<boolean>(false);
   const [customerName, setCustomerName] = useState<string>('');
   const [specialNotes, setSpecialNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
-  const [markingPaidId, setMarkingPaidId] = useState<number | null>(null);
+  const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
   const [paymentModalOrder, setPaymentModalOrder] = useState<OrderDTO | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [copiedUpi, setCopiedUpi] = useState<boolean>(false);
 
-  useEffect(() => {
-    setMenu(initialMenu);
-  }, [initialMenu]);
-
-  useEffect(() => {
-    setOrders(initialOrders);
-  }, [initialOrders]);
+  const fetchedItemsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     try {
-      const saved = sessionStorage.getItem(`tadka-cart-${table.qrSlug}`);
+      const saved = sessionStorage.getItem(`tadka-cart-${tableSlug}`);
       if (saved) {
         const parsed = JSON.parse(saved) as Record<string, number>;
         if (parsed && typeof parsed === 'object') {
-          const clean: Record<number, number> = {};
+          const clean: Record<string, number> = {};
           for (const [k, v] of Object.entries(parsed)) {
-            const id = Number(k);
             const qty = Number(v);
-            if (Number.isInteger(id) && id > 0 && Number.isInteger(qty) && qty > 0) {
-              clean[id] = Math.min(20, qty);
+            if (
+              typeof k === 'string' &&
+              k.length > 0 &&
+              Number.isInteger(qty) &&
+              qty > 0
+            ) {
+              clean[k] = Math.min(BLUEPRINT_LIMITS.MAX_ITEM_QUANTITY, qty);
             }
           }
           if (Object.keys(clean).length > 0) {
@@ -95,50 +117,106 @@ export function TableOrderClient({
     } catch {
       // Ignore storage errors in restricted iframes
     }
-  }, [table.qrSlug]);
+  }, [tableSlug]);
 
   useEffect(() => {
     try {
       if (Object.keys(cart).length === 0) {
-        sessionStorage.removeItem(`tadka-cart-${table.qrSlug}`);
+        sessionStorage.removeItem(`tadka-cart-${tableSlug}`);
       } else {
-        sessionStorage.setItem(`tadka-cart-${table.qrSlug}`, JSON.stringify(cart));
+        sessionStorage.setItem(`tadka-cart-${tableSlug}`, JSON.stringify(cart));
       }
     } catch {
       // Ignore storage errors in restricted iframes
     }
-  }, [cart, table.qrSlug]);
-
-  const isMutatingOrderRef = useRef(false);
-  const lastOrderMutationAtRef = useRef(0);
-
-  const pollTableState = useCallback(async () => {
-    const startedAt = Date.now();
-    const [ordersRes, menuRes] = await Promise.all([
-      apiJson<{ orders?: OrderDTO[] }>(
-        `/api/orders?tableSlug=${encodeURIComponent(table.qrSlug)}`
-      ),
-      apiJson<{ items?: MenuItemDTO[] }>('/api/menu'),
-    ]);
-
-    if (
-      ordersRes.ok &&
-      Array.isArray(ordersRes.data?.orders) &&
-      !isMutatingOrderRef.current &&
-      lastOrderMutationAtRef.current < startedAt
-    ) {
-      setOrders(ordersRes.data.orders);
-    }
-    if (menuRes.ok && Array.isArray(menuRes.data?.items)) {
-      setMenu(menuRes.data.items);
-    }
-  }, [table.qrSlug]);
+  }, [cart, tableSlug]);
 
   useEffect(() => {
-    pollTableState();
-    const interval = setInterval(pollTableState, 5000);
-    return () => clearInterval(interval);
-  }, [pollTableState]);
+    if (!authReady || !user) {
+      setTable(fallbackTable);
+      setTableResolved(true);
+      setMenu(SEED_MENU_ITEMS);
+      setHasLiveCatalog(false);
+      setOrders([]);
+      return;
+    }
+
+    if (user.displayName && !customerName) {
+      setCustomerName(user.displayName.split(' ')[0] ?? '');
+    }
+
+    const unsubTables = subscribeTables(
+      (nextTables) => {
+        if (nextTables.length > 0) {
+          const matched = nextTables.find((t) => t.qrSlug === tableSlug) ?? null;
+          setTable(matched);
+          setTableResolved(true);
+        }
+      },
+      () => {
+        setTable(fallbackTable);
+        setTableResolved(true);
+      }
+    );
+
+    const unsubMenu = subscribeMenuItems(
+      (nextMenu) => {
+        if (nextMenu.length > 0) {
+          setMenu(nextMenu);
+          setHasLiveCatalog(true);
+        } else {
+          setMenu(SEED_MENU_ITEMS);
+          setHasLiveCatalog(false);
+        }
+      },
+      () => {
+        setMenu(SEED_MENU_ITEMS);
+      }
+    );
+
+    let unsubOrders: () => void;
+    if (isAdmin) {
+      unsubOrders = subscribeAllOrders(
+        (allOrders) => {
+          setOrders(allOrders.filter((o) => o.tableSlug === tableSlug));
+        },
+        () => {}
+      );
+    } else if (user.emailVerified) {
+      unsubOrders = subscribeCustomerOrders(
+        user.uid,
+        tableSlug,
+        (nextOrders) => {
+          setOrders(nextOrders);
+        },
+        () => {}
+      );
+    } else {
+      unsubOrders = () => {};
+    }
+
+    return () => {
+      unsubTables();
+      unsubMenu();
+      unsubOrders();
+    };
+  }, [authReady, user, isAdmin, tableSlug, fallbackTable, customerName]);
+
+  useEffect(() => {
+    if (!user || !user.emailVerified || orders.length === 0) return;
+
+    for (const order of orders) {
+      if (fetchedItemsRef.current.has(order.id)) continue;
+      fetchedItemsRef.current.add(order.id);
+      fetchOrderItems(order.id)
+        .then((items) => {
+          setItemsByOrderId((prev) => ({ ...prev, [order.id]: items }));
+        })
+        .catch(() => {
+          fetchedItemsRef.current.delete(order.id);
+        });
+    }
+  }, [orders, user]);
 
   const filteredMenu = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -162,11 +240,14 @@ export function TableOrderClient({
     const menuById = new Map(menu.map((m) => [m.id, m]));
     return Object.entries(cart)
       .map(([idStr, qty]) => {
-        const item = menuById.get(Number(idStr));
+        const item = menuById.get(idStr);
         if (!item || qty <= 0) return null;
         return { item, quantity: qty, lineTotal: item.price * qty };
       })
-      .filter((x): x is { item: MenuItemDTO; quantity: number; lineTotal: number } => x !== null);
+      .filter(
+        (x): x is { item: MenuItemDTO; quantity: number; lineTotal: number } =>
+          x !== null
+      );
   }, [cart, menu]);
 
   const cartCount = useMemo(
@@ -178,14 +259,17 @@ export function TableOrderClient({
     [cartLines]
   );
 
-  // Active orders first, or most recent order for tracking
   const trackedOrder = useMemo(() => {
     if (orders.length === 0) return null;
-    const active = orders.find((o) => o.status !== 'SERVED' && o.status !== 'CANCELLED');
-    return active ?? orders[0];
-  }, [orders]);
+    const active = orders.find(
+      (o) => o.status !== 'SERVED' && o.status !== 'CANCELLED'
+    );
+    const chosen = active ?? orders[0];
+    const cachedItems = itemsByOrderId[chosen.id] ?? chosen.items;
+    return { ...chosen, items: cachedItems };
+  }, [orders, itemsByOrderId]);
 
-  const updateCartQty = (menuItemId: number, delta: number) => {
+  const updateCartQty = (menuItemId: string, delta: number) => {
     setErrorMessage(null);
     setCart((prev) => {
       const nextQty = (prev[menuItemId] ?? 0) + delta;
@@ -194,40 +278,47 @@ export function TableOrderClient({
         delete copy[menuItemId];
         return copy;
       }
-      return { ...prev, [menuItemId]: Math.min(20, nextQty) };
+      return {
+        ...prev,
+        [menuItemId]: Math.min(BLUEPRINT_LIMITS.MAX_ITEM_QUANTITY, nextQty),
+      };
     });
   };
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (cartLines.length === 0 || isSubmitting) return;
+    if (cartLines.length === 0 || isSubmitting || !table) return;
     setErrorMessage(null);
     setOrderNotice(null);
-    setIsSubmitting(true);
-    isMutatingOrderRef.current = true;
 
+    if (!user) {
+      const signedInUser = await signInWithGoogle();
+      if (!signedInUser) return;
+      setErrorMessage('Signed in! Please click Place Order again once the live menu syncs.');
+      return;
+    }
+
+    if (!hasLiveCatalog) {
+      setErrorMessage(
+        'The live canteen catalog is not initialized yet. Ask a canteen manager to sign in on /admin once.'
+      );
+      return;
+    }
+
+    setIsSubmitting(true);
     try {
-      const res = await apiJson<{ order?: OrderDTO }>('/api/orders', {
-        method: 'POST',
-        body: {
-          tableSlug: table.qrSlug,
-          customerName: customerName.trim() || null,
-          specialNotes: specialNotes.trim() || null,
-          items: cartLines.map((l) => ({
-            menuItemId: l.item.id,
-            quantity: l.quantity,
-          })),
-        },
+      const newOrder = await placeOrderInFirestore({
+        user,
+        table,
+        customerName: customerName.trim() || null,
+        specialNotes: specialNotes.trim() || null,
+        cartLines: cartLines.map((l) => ({ item: l.item, quantity: l.quantity })),
+        existingOrderNumbers: orders.map((o) => o.orderNumber),
       });
 
-      if (!res.ok || !res.data?.order) {
-        setErrorMessage(res.error || 'Could not place your order. Please try again.');
-        return;
-      }
-
-      const newOrder = res.data.order;
-      lastOrderMutationAtRef.current = Date.now();
-      setOrders((prev) => [newOrder, ...prev]);
+      fetchedItemsRef.current.add(newOrder.id);
+      setItemsByOrderId((prev) => ({ ...prev, [newOrder.id]: newOrder.items }));
+      setOrders((prev) => [newOrder, ...prev.filter((o) => o.id !== newOrder.id)]);
       setCart({});
       try {
         sessionStorage.removeItem(`tadka-cart-${table.qrSlug}`);
@@ -238,34 +329,31 @@ export function TableOrderClient({
       setIsCartOpen(false);
       setOrderNotice(`Order ${newOrder.orderNumber} sent to the kitchen!`);
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : 'Could not place your order.';
+      setErrorMessage(
+        raw.startsWith('{')
+          ? 'Could not submit your order because one or more items or table settings changed. Refresh and try again.'
+          : raw
+      );
     } finally {
-      isMutatingOrderRef.current = false;
       setIsSubmitting(false);
     }
   };
 
-  const handleMarkPaid = async (orderId: number) => {
+  const handleMarkPaid = async (orderId: string) => {
     setMarkingPaidId(orderId);
     setPaymentError(null);
-    isMutatingOrderRef.current = true;
 
     try {
-      const res = await apiJson<{ order?: OrderDTO }>(`/api/orders/${orderId}`, {
-        method: 'PATCH',
-        body: { paymentStatus: 'PAID' },
-      });
-
-      if (!res.ok || !res.data?.order) {
-        setPaymentError(res.error || 'Could not update payment status. Please try again.');
-        return;
-      }
-
-      const updatedOrder = res.data.order;
-      lastOrderMutationAtRef.current = Date.now();
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
+      await markOrderPaidInFirestore(orderId);
+      setOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, paymentStatus: 'PAID' } : o))
+      );
       setPaymentModalOrder(null);
+    } catch {
+      setPaymentError('Could not update payment status. Please try again.');
     } finally {
-      isMutatingOrderRef.current = false;
       setMarkingPaidId(null);
     }
   };
@@ -293,6 +381,32 @@ export function TableOrderClient({
       })
     : '';
 
+  if (tableResolved && (!table || !table.isActive)) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-xl flex-col items-center justify-center px-4 text-center">
+        <h1 className="font-display text-2xl font-bold text-zinc-900">
+          Table Not Found
+        </h1>
+        <p className="mt-2 text-sm text-zinc-600">
+          The scanned QR table link ({tableSlug}) is unavailable or inactive.
+        </p>
+        <Link
+          href="/table/table-1"
+          className="mt-6 inline-flex min-h-[44px] items-center rounded-xl bg-orange-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-orange-800"
+        >
+          Go to Table 1
+        </Link>
+      </main>
+    );
+  }
+
+  const displayTable = table ?? {
+    id: tableSlug,
+    tableNumber: Number.parseInt(tableSlug.replace('table-', ''), 10) || 1,
+    qrSlug: tableSlug,
+    isActive: true,
+  };
+
   return (
     <div className="min-h-screen bg-[#FAF9F6] pb-24 text-zinc-900">
       {/* Compact Sticky Top Bar */}
@@ -307,8 +421,8 @@ export function TableOrderClient({
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             </Link>
             <div className="min-w-0">
-              <h1 className="font-display truncate text-base font-bold text-zinc-900 sm:text-lg">
-                Table {table.tableNumber} Menu
+              <h1 className="font-display truncate text-sm font-bold text-zinc-900 sm:text-lg">
+                Table {displayTable.tableNumber} Menu
               </h1>
             </div>
           </div>
@@ -322,20 +436,61 @@ export function TableOrderClient({
             </Link>
           </nav>
 
-          <button
-            type="button"
-            onClick={() => setIsCartOpen(true)}
-            aria-label={`Open cart with ${cartCount} items`}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 whitespace-nowrap shrink-0"
-          >
-            <ShoppingBag className="h-4 w-4" aria-hidden="true" />
-            <span>Cart</span>
-            <span className="font-mono tabular-nums">({cartCount})</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {authReady && !user && (
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={() => signInWithGoogle()}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs font-semibold text-zinc-900 transition-colors hover:bg-zinc-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                <LogIn className="h-3.5 w-3.5 text-orange-700" aria-hidden="true" />
+                <span>{signingIn ? 'Signing in...' : 'Sign in'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsCartOpen(true)}
+              aria-label={`Open cart with ${cartCount} items`}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 whitespace-nowrap shrink-0"
+            >
+              <ShoppingBag className="h-4 w-4" aria-hidden="true" />
+              <span>Cart</span>
+              <span className="font-mono tabular-nums">({cartCount})</span>
+            </button>
+          </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-6xl px-4 pt-6 sm:px-6">
+        {authReady && !user && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-orange-200 bg-orange-50/80 px-5 py-4">
+            <div>
+              <p className="text-sm font-semibold text-zinc-900">
+                Sign in with Google to order at Table {displayTable.tableNumber}
+              </p>
+              <p className="mt-0.5 text-xs text-zinc-600">
+                Your session links your table order, UPI confirmation, and live kitchen updates.
+              </p>
+              {authError && (
+                <p role="alert" className="mt-2 text-xs font-medium text-red-700">
+                  {authError}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => signInWithGoogle()}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-orange-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-orange-800 disabled:opacity-50 whitespace-nowrap"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>{signingIn ? 'Connecting...' : 'Sign in with Google'}</span>
+            </button>
+          </div>
+        )}
+
         {orderNotice && (
           <div
             role="status"
@@ -356,7 +511,7 @@ export function TableOrderClient({
           </div>
         )}
 
-        {/* Live Auto-Polling Order Status Tracker */}
+        {/* Live Order Status Tracker */}
         {trackedOrder && (
           <section
             aria-label="Live order tracker"
@@ -370,7 +525,7 @@ export function TableOrderClient({
                     {trackedOrder.orderNumber}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>Table {table.tableNumber}</span>
+                  <span>Table {displayTable.tableNumber}</span>
                   {trackedOrder.customerName && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -440,19 +595,23 @@ export function TableOrderClient({
             {/* Itemized Summary + Notes + UPI Payment */}
             <div className="mt-5 grid gap-4 border-t border-zinc-100 pt-4 sm:grid-cols-2 sm:items-end">
               <div className="space-y-1.5 text-sm">
-                {trackedOrder.items.map((line) => (
-                  <div key={line.id} className="flex items-center justify-between gap-4">
-                    <span className="text-zinc-700">
-                      <span className="font-mono font-medium text-zinc-900">
-                        {line.quantity}x
-                      </span>{' '}
-                      {line.menuItem.name}
-                    </span>
-                    <span className="font-mono tabular-nums text-zinc-600">
-                      {formatINR(line.priceAtOrder * line.quantity)}
-                    </span>
-                  </div>
-                ))}
+                {trackedOrder.items.length > 0 ? (
+                  trackedOrder.items.map((line) => (
+                    <div key={line.id} className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-700">
+                        <span className="font-mono font-medium text-zinc-900">
+                          {line.quantity}x
+                        </span>{' '}
+                        {line.menuItemName}
+                      </span>
+                      <span className="font-mono tabular-nums text-zinc-600">
+                        {formatINR(line.priceAtOrder * line.quantity)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-sm text-zinc-700">{trackedOrder.itemSummary}</p>
+                )}
                 {trackedOrder.specialNotes && (
                   <p className="pt-1 text-xs text-zinc-500">
                     Note: {trackedOrder.specialNotes}
@@ -583,7 +742,7 @@ export function TableOrderClient({
                   type="button"
                   aria-selected={active}
                   onClick={() => setSelectedCategory(cat)}
-                  className={`min-h-[40px] rounded-lg px-1.5 py-2 text-center text-xs font-medium transition-colors whitespace-nowrap sm:px-4 sm:text-sm ${
+                  className={`min-h-[40px] rounded-lg px-1 py-2 text-center text-[11px] font-medium transition-colors whitespace-nowrap sm:px-4 sm:text-sm ${
                     active
                       ? 'bg-white text-zinc-900 shadow-xs'
                       : 'text-zinc-600 hover:text-zinc-900'
@@ -712,7 +871,7 @@ export function TableOrderClient({
         )}
       </main>
 
-      {/* Bottom Sticky Cart Trigger Bar (compact 56px, only when cart has items) */}
+      {/* Bottom Sticky Cart Trigger Bar */}
       {cartCount > 0 && !isCartOpen && (
         <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-200 bg-white/95 px-4 py-2 backdrop-blur-md">
           <div className="mx-auto flex max-w-6xl items-center justify-between gap-4">
@@ -751,7 +910,7 @@ export function TableOrderClient({
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4">
               <div>
                 <h2 id="cart-drawer-title" className="font-display text-lg font-bold text-zinc-900">
-                  Your Table {table.tableNumber} Order
+                  Your Table {displayTable.tableNumber} Order
                 </h2>
                 <p className="text-xs text-zinc-500">
                   Sent directly to the kitchen upon confirmation
@@ -832,6 +991,7 @@ export function TableOrderClient({
                       <input
                         id="customer-name"
                         type="text"
+                        maxLength={BLUEPRINT_LIMITS.CUSTOMER_NAME_MAX}
                         value={customerName}
                         onChange={(e) => setCustomerName(e.target.value)}
                         placeholder="e.g. Rohan"
@@ -849,6 +1009,7 @@ export function TableOrderClient({
                       <textarea
                         id="special-notes"
                         rows={2}
+                        maxLength={BLUEPRINT_LIMITS.SPECIAL_NOTES_MAX}
                         value={specialNotes}
                         onChange={(e) => setSpecialNotes(e.target.value)}
                         placeholder="e.g. Less spicy, extra mint chutney, no ice"
@@ -872,15 +1033,31 @@ export function TableOrderClient({
                     {formatINR(cartTotal)}
                   </span>
                 </div>
-                <button
-                  type="submit"
-                  disabled={cartLines.length === 0 || isSubmitting}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center rounded-xl bg-orange-700 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-orange-800 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isSubmitting
-                    ? 'Sending Order to Kitchen...'
-                    : `Place Order · ${formatINR(cartTotal)}`}
-                </button>
+                {user ? (
+                  <button
+                    type="submit"
+                    disabled={cartLines.length === 0 || isSubmitting}
+                    className="inline-flex min-h-[48px] w-full items-center justify-center rounded-xl bg-orange-700 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-orange-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isSubmitting
+                      ? 'Sending Order to Kitchen...'
+                      : `Place Order · ${formatINR(cartTotal)}`}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={signingIn}
+                    onClick={() => signInWithGoogle()}
+                    className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-orange-700 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-orange-800 disabled:opacity-50"
+                  >
+                    <LogIn className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {signingIn
+                        ? 'Signing in...'
+                        : `Sign in with Google to Order · ${formatINR(cartTotal)}`}
+                    </span>
+                  </button>
+                )}
               </div>
             </form>
           </div>
@@ -899,7 +1076,7 @@ export function TableOrderClient({
             <div className="flex items-start justify-between gap-4 border-b border-zinc-100 pb-4">
               <div>
                 <p className="font-mono text-xs font-semibold text-orange-700">
-                  {paymentModalOrder.orderNumber} · Table {table.tableNumber}
+                  {paymentModalOrder.orderNumber} · Table {displayTable.tableNumber}
                 </p>
                 <h2 id="upi-modal-title" className="font-display mt-0.5 text-xl font-bold text-zinc-900">
                   Pay {formatINR(paymentModalOrder.totalAmount)} via UPI

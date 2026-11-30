@@ -1,5 +1,5 @@
 export interface TableInfo {
-  id: number;
+  id: string;
   tableNumber: number;
   qrSlug: string;
   isActive: boolean;
@@ -7,7 +7,8 @@ export interface TableInfo {
 }
 
 export interface MenuItemDTO {
-  id: number;
+  id: string;
+  itemNumber: number;
   name: string;
   description: string;
   price: number;
@@ -18,24 +19,31 @@ export interface MenuItemDTO {
 }
 
 export interface OrderItemDTO {
-  id: number;
-  orderId: number;
-  menuItemId: number;
+  id: string;
+  orderId: string;
+  customerUid: string;
+  menuItemId: string;
+  menuItemName: string;
+  isVeg: boolean;
+  category: string;
   quantity: number;
   priceAtOrder: number;
-  menuItem: MenuItemDTO;
 }
 
 export interface OrderDTO {
-  id: number;
+  id: string;
   orderNumber: string;
-  tableId: number;
-  table: TableInfo;
+  tableId: string;
+  tableNumber: number;
+  tableSlug: string;
+  customerUid: string;
   customerName: string | null;
   specialNotes: string | null;
   status: string;
   totalAmount: number;
   paymentStatus: string;
+  itemCount: number;
+  itemSummary: string;
   createdAt: string;
   items: OrderItemDTO[];
 }

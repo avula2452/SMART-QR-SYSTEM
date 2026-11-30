@@ -1,0 +1,317 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'avula2452@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidCategory(category) {
+      return category is string && category in ['Starters', 'Mains', 'Beverages', 'Desserts'];
+    }
+
+    function isValidOrderStatus(status) {
+      return status is string && status in ['PENDING', 'PREPARING', 'READY', 'SERVED', 'CANCELLED'];
+    }
+
+    function isValidPaymentStatus(paymentStatus) {
+      return paymentStatus is string && paymentStatus in ['UNPAID', 'PAID'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidTable(data, tableId) {
+      return data.keys().hasAll(['tableNumber', 'qrSlug', 'isActive', 'updatedAt'])
+        && data.keys().hasOnly(['tableNumber', 'qrSlug', 'isActive', 'updatedAt'])
+        && data.tableNumber is int
+        && data.tableNumber >= 1 && data.tableNumber <= 100
+        && data.qrSlug is string
+        && data.qrSlug.size() >= 3 && data.qrSlug.size() <= 32
+        && data.qrSlug.matches('^[a-z0-9-]+$')
+        && data.qrSlug == tableId
+        && data.isActive is bool
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidMenuItem(data) {
+      return data.keys().hasAll([
+          'itemNumber', 'name', 'description', 'price',
+          'category', 'isVeg', 'isAvailable', 'prepTimeMins', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'itemNumber', 'name', 'description', 'price',
+          'category', 'isVeg', 'isAvailable', 'prepTimeMins', 'updatedAt'
+        ])
+        && data.itemNumber is int
+        && data.itemNumber >= 1 && data.itemNumber <= 100000
+        && data.name is string
+        && data.name.size() >= 2 && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() >= 1 && data.description.size() <= 300
+        && (data.price is int || data.price is float)
+        && data.price > 0 && data.price <= 100000
+        && isValidCategory(data.category)
+        && data.isVeg is bool
+        && data.isAvailable is bool
+        && data.prepTimeMins is int
+        && data.prepTimeMins >= 1 && data.prepTimeMins <= 180
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'orderNumber', 'tableId', 'tableNumber', 'tableSlug',
+          'customerUid', 'status', 'paymentStatus', 'totalAmount',
+          'itemCount', 'itemSummary', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderNumber', 'tableId', 'tableNumber', 'tableSlug',
+          'customerUid', 'customerName', 'specialNotes', 'status',
+          'paymentStatus', 'totalAmount', 'itemCount', 'itemSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.orderNumber is string
+        && data.orderNumber.size() >= 5 && data.orderNumber.size() <= 20
+        && data.orderNumber.matches('^ORD-[0-9]+$')
+        && data.tableId is string
+        && isValidId(data.tableId)
+        && data.tableNumber is int
+        && data.tableNumber >= 1 && data.tableNumber <= 100
+        && data.tableSlug is string
+        && data.tableSlug.size() >= 3 && data.tableSlug.size() <= 32
+        && data.tableSlug.matches('^[a-z0-9-]+$')
+        && data.customerUid is string
+        && data.customerUid.size() >= 1 && data.customerUid.size() <= 128
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 80))
+        && (!('specialNotes' in data) || (data.specialNotes is string && data.specialNotes.size() <= 300))
+        && isValidOrderStatus(data.status)
+        && isValidPaymentStatus(data.paymentStatus)
+        && (data.totalAmount is int || data.totalAmount is float)
+        && data.totalAmount > 0 && data.totalAmount <= 1000000
+        && data.itemCount is int
+        && data.itemCount >= 1 && data.itemCount <= 50
+        && data.itemSummary is string
+        && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrderItem(data, orderId) {
+      return data.keys().hasAll([
+          'orderId', 'customerUid', 'menuItemId', 'menuItemName',
+          'isVeg', 'category', 'quantity', 'priceAtOrder'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'customerUid', 'menuItemId', 'menuItemName',
+          'isVeg', 'category', 'quantity', 'priceAtOrder'
+        ])
+        && data.orderId is string
+        && data.orderId == orderId
+        && data.customerUid is string
+        && data.customerUid.size() >= 1 && data.customerUid.size() <= 128
+        && data.menuItemId is string
+        && isValidId(data.menuItemId)
+        && data.menuItemName is string
+        && data.menuItemName.size() >= 2 && data.menuItemName.size() <= 80
+        && data.isVeg is bool
+        && isValidCategory(data.category)
+        && data.quantity is int
+        && data.quantity >= 1 && data.quantity <= 50
+        && (data.priceAtOrder is int || data.priceAtOrder is float)
+        && data.priceAtOrder > 0 && data.priceAtOrder <= 100000;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string
+        && data.email.size() >= 3 && data.email.size() <= 120
+        && data.displayName is string
+        && data.displayName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStatusTransition(fromStatus, toStatus) {
+      return fromStatus == toStatus
+        || (fromStatus == 'PENDING' && toStatus in ['PREPARING', 'READY', 'SERVED', 'CANCELLED'])
+        || (fromStatus == 'PREPARING' && toStatus in ['READY', 'SERVED', 'CANCELLED'])
+        || (fromStatus == 'READY' && toStatus in ['SERVED', 'CANCELLED']);
+    }
+
+    function hasImmutableOrderCoreFields() {
+      return incoming().orderNumber == existing().orderNumber
+        && incoming().tableId == existing().tableId
+        && incoming().tableNumber == existing().tableNumber
+        && incoming().tableSlug == existing().tableSlug
+        && incoming().customerUid == existing().customerUid
+        && incoming().totalAmount == existing().totalAmount
+        && incoming().itemCount == existing().itemCount
+        && incoming().itemSummary == existing().itemSummary
+        && incoming().createdAt == existing().createdAt
+        && (!('customerName' in existing()) ? !('customerName' in incoming()) : ('customerName' in incoming() && incoming().customerName == existing().customerName))
+        && (!('specialNotes' in existing()) ? !('specialNotes' in incoming()) : ('specialNotes' in incoming() && incoming().specialNotes == existing().specialNotes));
+    }
+
+    // --- Connection Probe Path ---
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // --- Dining Tables Catalog (Non-PII) ---
+    match /tables/{tableId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isAdmin() && isValidId(tableId) && isValidTable(incoming(), tableId);
+      allow delete: if false;
+    }
+
+    // --- Menu Items Catalog (Non-PII) ---
+    match /menuItems/{menuItemId} {
+      allow get, list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(menuItemId) && isValidMenuItem(incoming());
+      allow update: if isAdmin()
+        && isValidId(menuItemId)
+        && isValidMenuItem(incoming())
+        && incoming().itemNumber == existing().itemNumber
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'price', 'category', 'isVeg', 'isAvailable', 'prepTimeMins', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(menuItemId);
+    }
+
+    // --- Customer Orders ---
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        (isVerifiedUser() && existing().customerUid == request.auth.uid) || isAdmin()
+      );
+      allow list: if (isVerifiedUser() && existing().customerUid == request.auth.uid) || isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().customerUid == request.auth.uid
+        && incoming().status == 'PENDING'
+        && incoming().paymentStatus == 'UNPAID'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/tables/$(incoming().tableId))
+        && get(/databases/$(database)/documents/tables/$(incoming().tableId)).data.isActive == true
+        && get(/databases/$(database)/documents/tables/$(incoming().tableId)).data.qrSlug == incoming().tableSlug
+        && get(/databases/$(database)/documents/tables/$(incoming().tableId)).data.tableNumber == incoming().tableNumber;
+
+      allow update: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && hasImmutableOrderCoreFields()
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Kitchen / Manager Admin advancing status or recording payment
+          (
+            isAdmin()
+            && existing().status != 'SERVED'
+            && existing().status != 'CANCELLED'
+            && isValidStatusTransition(existing().status, incoming().status)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt'])
+          )
+          ||
+          // Tier 2: Order owner confirming UPI payment on active order
+          (
+            existing().customerUid == request.auth.uid
+            && existing().status != 'CANCELLED'
+            && existing().paymentStatus == 'UNPAID'
+            && incoming().paymentStatus == 'PAID'
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+
+      // --- Order Line Items Subcollection (Master Gate + Atomicity) ---
+      match /items/{itemId} {
+        allow get: if isValidId(orderId) && isValidId(itemId) && (
+          (isVerifiedUser() && existing().customerUid == request.auth.uid) || isAdmin()
+        );
+        allow list: if (isVerifiedUser() && existing().customerUid == request.auth.uid) || isAdmin();
+
+        allow create: if isVerifiedUser()
+          && isValidId(orderId)
+          && isValidId(itemId)
+          && isValidOrderItem(incoming(), orderId)
+          && incoming().customerUid == request.auth.uid
+          && exists(/databases/$(database)/documents/menuItems/$(incoming().menuItemId))
+          && get(/databases/$(database)/documents/menuItems/$(incoming().menuItemId)).data.isAvailable == true
+          && existsAfter(/databases/$(database)/documents/orders/$(orderId))
+          && getAfter(/databases/$(database)/documents/orders/$(orderId)).data.customerUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/orders/$(orderId)).data.status == 'PENDING';
+
+        allow update, delete: if false;
+      }
+    }
+
+    // --- User Profiles (PII Isolated to Owner or Admin) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // --- Admin Allowlist (Read-only for self, never client-writable) ---
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+  }
+}

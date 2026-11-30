@@ -1,7 +1,8 @@
 node_modules/
 .next/
 build/
-dist/
+dist/dev/
+dist/cache/
 coverage/
 .DS_Store
 *.log

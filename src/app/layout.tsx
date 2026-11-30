@@ -5,6 +5,7 @@ import {
   JetBrains_Mono,
 } from 'next/font/google';
 import './globals.css';
+import { FirebaseProvider } from '@/components/FirebaseProvider';
 
 const bricolage = Bricolage_Grotesque({
   subsets: ['latin'],
@@ -50,7 +51,7 @@ export default function RootLayout({
       className={`${bricolage.variable} ${plusJakarta.variable} ${jetbrainsMono.variable}`}
     >
       <body className="min-h-screen bg-[#FAF9F6] text-zinc-900 selection:bg-orange-100 selection:text-orange-900">
-        {children}
+        <FirebaseProvider>{children}</FirebaseProvider>
       </body>
     </html>
   );

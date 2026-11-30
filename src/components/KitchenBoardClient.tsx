@@ -1,28 +1,31 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   CheckCircle2,
   ChefHat,
   Clock,
   Flame,
+  LogIn,
   RefreshCw,
+  ShieldAlert,
   Utensils,
   XCircle,
 } from 'lucide-react';
-import type { OrderDTO } from '@/types/canteen';
+import type { OrderDTO, OrderItemDTO } from '@/types/canteen';
 import {
   formatElapsedMinutes,
   formatINR,
   type OrderStatus,
 } from '@/lib/order-logic';
-import { apiJson } from '@/lib/api-client';
+import {
+  advanceOrderStatusInFirestore,
+  fetchOrderItems,
+  subscribeAllOrders,
+} from '@/lib/firestore-canteen';
 import { VegMark } from '@/components/VegMark';
-
-interface KitchenBoardClientProps {
-  initialOrders: OrderDTO[];
-  initialNowMs: number;
-}
+import { useFirebaseAuth } from '@/components/FirebaseProvider';
 
 const COLUMNS: Array<{
   status: OrderStatus;
@@ -58,54 +61,60 @@ const COLUMNS: Array<{
   },
 ];
 
-export function KitchenBoardClient({
-  initialOrders,
-  initialNowMs,
-}: KitchenBoardClientProps) {
-  const [orders, setOrders] = useState<OrderDTO[]>(initialOrders);
-  const [nowMs, setNowMs] = useState<number>(initialNowMs);
-  const [updatingId, setUpdatingId] = useState<number | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+export function KitchenBoardClient() {
+  const { user, authReady, isAdmin, signingIn, authError, signInWithGoogle } =
+    useFirebaseAuth();
+
+  const [orders, setOrders] = useState<OrderDTO[]>([]);
+  const [itemsByOrderId, setItemsByOrderId] = useState<
+    Record<string, OrderItemDTO[]>
+  >({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [resubscribeNonce, setResubscribeNonce] = useState<number>(0);
 
-  const isMutatingRef = useRef(false);
-  const lastMutationAtRef = useRef(0);
-
-  useEffect(() => {
-    setOrders(initialOrders);
-  }, [initialOrders]);
-
-  const fetchOrders = useCallback(async (manual = false) => {
-    if (manual) setIsRefreshing(true);
-    const startedAt = Date.now();
-    try {
-      const res = await apiJson<{ orders?: OrderDTO[] }>('/api/orders');
-      if (
-        res.ok &&
-        Array.isArray(res.data?.orders) &&
-        !isMutatingRef.current &&
-        lastMutationAtRef.current < startedAt
-      ) {
-        setOrders(res.data.orders);
-        setErrorMsg(null);
-      } else if (!res.ok && manual) {
-        setErrorMsg(res.error || 'Could not refresh orders.');
-      }
-    } finally {
-      if (manual) setIsRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchOrders(false);
-    const poll = setInterval(() => fetchOrders(false), 5000);
-    return () => clearInterval(poll);
-  }, [fetchOrders]);
+  const fetchedItemsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const ticker = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(ticker);
   }, []);
+
+  useEffect(() => {
+    if (!authReady || !user || !isAdmin) {
+      setOrders([]);
+      return;
+    }
+
+    const unsub = subscribeAllOrders(
+      (nextOrders) => {
+        setOrders(nextOrders);
+        setErrorMsg(null);
+      },
+      () => {
+        setErrorMsg('Unable to sync live kitchen tickets. Please try refreshing.');
+      }
+    );
+
+    return () => unsub();
+  }, [authReady, user, isAdmin, resubscribeNonce]);
+
+  useEffect(() => {
+    if (!user || !isAdmin || orders.length === 0) return;
+
+    for (const order of orders) {
+      if (fetchedItemsRef.current.has(order.id)) continue;
+      fetchedItemsRef.current.add(order.id);
+      fetchOrderItems(order.id)
+        .then((items) => {
+          setItemsByOrderId((prev) => ({ ...prev, [order.id]: items }));
+        })
+        .catch(() => {
+          fetchedItemsRef.current.delete(order.id);
+        });
+    }
+  }, [orders, user, isAdmin]);
 
   const ordersByStatus = useMemo(() => {
     const grouped: Record<string, OrderDTO[]> = {
@@ -119,37 +128,116 @@ export function KitchenBoardClient({
     );
     for (const order of sorted) {
       if (grouped[order.status]) {
-        grouped[order.status].push(order);
+        grouped[order.status].push({
+          ...order,
+          items: itemsByOrderId[order.id] ?? order.items,
+        });
       }
     }
     grouped.SERVED.reverse();
     return grouped;
-  }, [orders]);
+  }, [orders, itemsByOrderId]);
 
-  const handleAdvance = async (orderId: number, nextStatus: OrderStatus) => {
+  const handleAdvance = async (orderId: string, nextStatus: OrderStatus) => {
     setUpdatingId(orderId);
     setErrorMsg(null);
-    isMutatingRef.current = true;
 
     try {
-      const res = await apiJson<{ order?: OrderDTO }>(`/api/orders/${orderId}`, {
-        method: 'PATCH',
-        body: { status: nextStatus },
-      });
-
-      if (!res.ok || !res.data?.order) {
-        setErrorMsg(res.error || 'Failed to update ticket status.');
-        return;
-      }
-
-      const updatedOrder = res.data.order;
-      lastMutationAtRef.current = Date.now();
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
+      await advanceOrderStatusInFirestore(orderId, nextStatus);
+      setOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o))
+      );
+    } catch {
+      setErrorMsg('Failed to update ticket status. Please try again.');
     } finally {
-      isMutatingRef.current = false;
       setUpdatingId(null);
     }
   };
+
+  if (!authReady) {
+    return (
+      <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center text-sm text-zinc-600">
+          Loading Kitchen Display System...
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-14 sm:px-6">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center">
+          <span className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-xl bg-orange-50 text-orange-700">
+            <ChefHat className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <h1 className="font-display mt-4 text-2xl font-bold text-zinc-900">
+            Kitchen Display System
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-zinc-600">
+            Sign in with an authorized canteen staff Google account to view and advance live kitchen tickets.
+          </p>
+          {authError && (
+            <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+              {authError}
+            </p>
+          )}
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => signInWithGoogle()}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-orange-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-orange-800 disabled:opacity-50"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+            </button>
+            <Link
+              href="/table/table-1"
+              className="inline-flex min-h-[44px] items-center rounded-xl border border-zinc-300 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-50"
+            >
+              Browse Table 1 Menu
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-14 sm:px-6">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center">
+          <span className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+            <ShieldAlert className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <h1 className="font-display mt-4 text-2xl font-bold text-zinc-900">
+            Kitchen Staff Access Required
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-zinc-600">
+            Signed in as <span className="font-medium text-zinc-900">{user.email}</span>. Live kitchen ticket management is restricted to canteen staff accounts.
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => signInWithGoogle()}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>Switch Google Account</span>
+            </button>
+            <Link
+              href="/table/table-1"
+              className="inline-flex min-h-[44px] items-center rounded-xl border border-zinc-300 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-50"
+            >
+              Go to Table 1 Ordering
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
@@ -160,7 +248,7 @@ export function KitchenBoardClient({
             Kitchen Display System
           </h1>
           <p className="mt-1 text-sm text-zinc-600">
-            Live queue refreshing every 5 seconds ·{' '}
+            Real-time queue ·{' '}
             <span className="font-mono tabular-nums font-medium text-zinc-900">
               {ordersByStatus.PENDING.length} pending
             </span>{' '}
@@ -177,15 +265,11 @@ export function KitchenBoardClient({
 
         <button
           type="button"
-          onClick={() => fetchOrders(true)}
-          disabled={isRefreshing}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 py-2 text-sm font-semibold text-zinc-900 transition-colors hover:bg-zinc-50 disabled:opacity-50"
+          onClick={() => setResubscribeNonce((n) => n + 1)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 py-2 text-sm font-semibold text-zinc-900 transition-colors hover:bg-zinc-50"
         >
-          <RefreshCw
-            className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`}
-            aria-hidden="true"
-          />
-          <span>{isRefreshing ? 'Refreshing...' : 'Refresh Board'}</span>
+          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+          <span>Sync Board</span>
         </button>
       </div>
 
@@ -252,7 +336,7 @@ export function KitchenBoardClient({
                               ·
                             </span>
                             <span className="text-sm font-semibold text-orange-700">
-                              Table {order.table.tableNumber}
+                              Table {order.tableNumber}
                             </span>
                           </div>
                           <p className="mt-0.5 text-xs text-zinc-500">
@@ -271,21 +355,27 @@ export function KitchenBoardClient({
                         </div>
                       </div>
 
-                      <ul className="mt-3 space-y-2 text-sm">
-                        {order.items.map((line) => (
-                          <li key={line.id} className="flex items-start justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <VegMark isVeg={line.menuItem.isVeg} showLabel={false} />
-                              <span className="font-medium text-zinc-900">
-                                <span className="font-mono font-bold text-orange-700">
-                                  {line.quantity}x
-                                </span>{' '}
-                                {line.menuItem.name}
-                              </span>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
+                      {order.items.length > 0 ? (
+                        <ul className="mt-3 space-y-2 text-sm">
+                          {order.items.map((line) => (
+                            <li key={line.id} className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <VegMark isVeg={line.isVeg} showLabel={false} />
+                                <span className="font-medium text-zinc-900">
+                                  <span className="font-mono font-bold text-orange-700">
+                                    {line.quantity}x
+                                  </span>{' '}
+                                  {line.menuItemName}
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="mt-3 text-sm font-medium text-zinc-900">
+                          {order.itemSummary}
+                        </p>
+                      )}
 
                       {order.specialNotes && (
                         <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-950">
@@ -352,11 +442,9 @@ export function KitchenBoardClient({
                     {order.orderNumber}
                   </span>
                   <span className="text-zinc-400">·</span>
-                  <span className="text-zinc-700">Table {order.table.tableNumber}</span>
+                  <span className="text-zinc-700">Table {order.tableNumber}</span>
                   <span className="text-zinc-400">·</span>
-                  <span className="text-zinc-500">
-                    {order.items.map((i) => `${i.quantity}x ${i.menuItem.name}`).join(', ')}
-                  </span>
+                  <span className="text-zinc-500">{order.itemSummary}</span>
                 </div>
                 <span className="font-mono font-semibold tabular-nums text-zinc-900">
                   {formatINR(order.totalAmount)}

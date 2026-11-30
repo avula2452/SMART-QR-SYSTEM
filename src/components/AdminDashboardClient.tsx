@@ -1,35 +1,45 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { QRCodeSVG } from 'qrcode.react';
-import { ExternalLink, Plus, Printer, QrCode } from 'lucide-react';
+import {
+  ExternalLink,
+  LayoutGrid,
+  LogIn,
+  Plus,
+  Printer,
+  QrCode,
+  ShieldAlert,
+} from 'lucide-react';
 import type { MenuItemDTO, OrderDTO, TableInfo } from '@/types/canteen';
 import {
+  BLUEPRINT_LIMITS,
   MENU_CATEGORIES,
   calculateTodayRevenue,
   formatINR,
   sortMenuItemsByCategory,
+  validateMenuItemInput,
 } from '@/lib/order-logic';
-import { apiJson } from '@/lib/api-client';
+import {
+  SEED_MENU_ITEMS,
+  SEED_TABLES,
+  addMenuItemInFirestore,
+  subscribeAllOrders,
+  subscribeMenuItems,
+  subscribeTables,
+  toggleMenuAvailabilityInFirestore,
+} from '@/lib/firestore-canteen';
 import { VegMark } from '@/components/VegMark';
+import { useFirebaseAuth } from '@/components/FirebaseProvider';
 
-interface AdminDashboardClientProps {
-  initialMenu: MenuItemDTO[];
-  initialTables: TableInfo[];
-  initialOrders: OrderDTO[];
-}
+export function AdminDashboardClient() {
+  const { user, authReady, isAdmin, signingIn, authError, signInWithGoogle } =
+    useFirebaseAuth();
 
-export function AdminDashboardClient({
-  initialMenu,
-  initialTables,
-  initialOrders,
-}: AdminDashboardClientProps) {
-  const router = useRouter();
-  const [menu, setMenu] = useState<MenuItemDTO[]>(initialMenu);
-  const [orders, setOrders] = useState<OrderDTO[]>(initialOrders);
-  const [tables] = useState<TableInfo[]>(initialTables);
+  const [menu, setMenu] = useState<MenuItemDTO[]>(SEED_MENU_ITEMS);
+  const [orders, setOrders] = useState<OrderDTO[]>([]);
+  const [tables, setTables] = useState<TableInfo[]>(SEED_TABLES);
   const [origin, setOrigin] = useState<string>('');
   const [dietFilter, setDietFilter] = useState<'all' | 'veg' | 'non-veg'>('all');
 
@@ -43,40 +53,46 @@ export function AdminDashboardClient({
   const [isAdding, setIsAdding] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
-  const [togglingId, setTogglingId] = useState<number | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [stockError, setStockError] = useState<string | null>(null);
-
-  const hasMutatedMenuRef = useRef(false);
-  const inFlightMutationsRef = useRef(0);
-
-  useEffect(() => {
-    if (inFlightMutationsRef.current === 0) {
-      setMenu(initialMenu);
-    }
-  }, [initialMenu]);
-
-  useEffect(() => {
-    setOrders(initialOrders);
-  }, [initialOrders]);
 
   useEffect(() => {
     setOrigin(window.location.origin);
-    Promise.all([
-      apiJson<{ items?: MenuItemDTO[] }>('/api/menu'),
-      apiJson<{ orders?: OrderDTO[] }>('/api/orders'),
-    ])
-      .then(([menuRes, ordersRes]) => {
-        if (!hasMutatedMenuRef.current && menuRes.ok && Array.isArray(menuRes.data?.items)) {
-          setMenu(menuRes.data.items);
-        }
-        if (ordersRes.ok && Array.isArray(ordersRes.data?.orders)) {
-          setOrders(ordersRes.data.orders);
-        }
-      })
-      .catch(() => {
-        // Keep initial SSR props if background refresh fails
-      });
   }, []);
+
+  useEffect(() => {
+    if (!authReady || !user || !isAdmin) {
+      setOrders([]);
+      return;
+    }
+
+    const unsubTables = subscribeTables(
+      (nextTables) => {
+        if (nextTables.length > 0) setTables(nextTables);
+      },
+      () => {}
+    );
+
+    const unsubMenu = subscribeMenuItems(
+      (nextMenu) => {
+        if (nextMenu.length > 0) setMenu(nextMenu);
+      },
+      () => {}
+    );
+
+    const unsubOrders = subscribeAllOrders(
+      (nextOrders) => {
+        setOrders(nextOrders);
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubTables();
+      unsubMenu();
+      unsubOrders();
+    };
+  }, [authReady, user, isAdmin]);
 
   const todayStats = useMemo(() => calculateTodayRevenue(orders), [orders]);
   const availableCount = useMemo(
@@ -93,31 +109,20 @@ export function AdminDashboardClient({
   }, [menu, dietFilter]);
 
   const handleToggleStock = async (item: MenuItemDTO) => {
-    hasMutatedMenuRef.current = true;
-    inFlightMutationsRef.current += 1;
     setTogglingId(item.id);
     setStockError(null);
+    const nextAvailability = !item.isAvailable;
+
     try {
-      const res = await apiJson<{ item?: MenuItemDTO }>(`/api/menu/${item.id}`, {
-        method: 'PATCH',
-        body: { isAvailable: !item.isAvailable },
-      });
-
-      if (!res.ok || !res.data?.item) {
-        setStockError(res.error || `Failed to update ${item.name}. Please try again.`);
-        return;
-      }
-
-      const updatedItem = res.data.item;
-      const freshMenuRes = await apiJson<{ items?: MenuItemDTO[] }>('/api/menu');
-      if (freshMenuRes.ok && Array.isArray(freshMenuRes.data?.items)) {
-        setMenu(freshMenuRes.data.items);
-      } else {
-        setMenu((prev) => prev.map((m) => (m.id === item.id ? updatedItem : m)));
-      }
-      router.refresh();
+      await toggleMenuAvailabilityInFirestore(item.id, nextAvailability);
+      setMenu((prev) =>
+        prev.map((m) =>
+          m.id === item.id ? { ...m, isAvailable: nextAvailability } : m
+        )
+      );
+    } catch {
+      setStockError(`Failed to update ${item.name}. Please try again.`);
     } finally {
-      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       setTogglingId(null);
     }
   };
@@ -129,55 +134,132 @@ export function AdminDashboardClient({
 
     const parsedPrice = Number(price);
     const parsedPrep = Number.parseInt(prepTimeMins || '10', 10);
-    if (!name.trim() || name.trim().length < 2) {
-      setFormError('Enter a dish name (at least 2 characters).');
-      return;
-    }
-    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-      setFormError('Enter a valid price in ₹ (greater than 0).');
-      return;
-    }
-    if (!Number.isInteger(parsedPrep) || parsedPrep < 1) {
-      setFormError('Prep time must be at least 1 minute.');
+    const check = validateMenuItemInput({
+      name,
+      description,
+      price: parsedPrice,
+      category,
+      prepTimeMins: parsedPrep,
+      isVeg,
+    });
+    if (!check.ok) {
+      setFormError(check.error);
       return;
     }
 
-    hasMutatedMenuRef.current = true;
-    inFlightMutationsRef.current += 1;
     setIsAdding(true);
-
     try {
-      const res = await apiJson<{ item?: MenuItemDTO }>('/api/menu', {
-        method: 'POST',
-        body: {
-          name: name.trim(),
-          description: description.trim(),
-          price: parsedPrice,
-          category,
-          prepTimeMins: parsedPrep,
-          isVeg,
-          isAvailable: true,
-        },
+      const createdItem = await addMenuItemInFirestore({
+        existingItems: menu,
+        name: check.data.name,
+        description: check.data.description,
+        price: check.data.price,
+        category: check.data.category,
+        prepTimeMins: check.data.prepTimeMins,
+        isVeg: check.data.isVeg,
       });
 
-      if (!res.ok || !res.data?.item) {
-        setFormError(res.error || 'Failed to add dish.');
-        return;
-      }
-
-      const createdItem = res.data.item;
-      setMenu((prev) => sortMenuItemsByCategory([...prev, createdItem]));
+      setMenu((prev) => {
+        if (prev.some((m) => m.id === createdItem.id)) return prev;
+        return sortMenuItemsByCategory([...prev, createdItem]);
+      });
       setName('');
       setDescription('');
       setPrice('');
       setPrepTimeMins('10');
       setFormSuccess(`Added "${createdItem.name}" to ${createdItem.category}.`);
-      router.refresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to add dish.';
+      setFormError(msg.startsWith('{') ? 'Could not save dish. Please try again.' : msg);
     } finally {
-      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       setIsAdding(false);
     }
   };
+
+  if (!authReady) {
+    return (
+      <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center text-sm text-zinc-600">
+          Loading Manager &amp; QR Hub...
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-14 sm:px-6">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center">
+          <span className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+            <LayoutGrid className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <h1 className="font-display mt-4 text-2xl font-bold text-zinc-900">
+            Manager &amp; QR Hub
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-zinc-600">
+            Sign in with your canteen manager Google account to manage menu stock, add dishes, view daily revenue, and print table QR cards.
+          </p>
+          {authError && (
+            <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+              {authError}
+            </p>
+          )}
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => signInWithGoogle()}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-orange-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-orange-800 disabled:opacity-50"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+            </button>
+            <Link
+              href="/table/table-1"
+              className="inline-flex min-h-[44px] items-center rounded-xl border border-zinc-300 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-50"
+            >
+              Browse Table 1 Menu
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-14 sm:px-6">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-8 text-center">
+          <span className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+            <ShieldAlert className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <h1 className="font-display mt-4 text-2xl font-bold text-zinc-900">
+            Manager Access Required
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-zinc-600">
+            Signed in as <span className="font-medium text-zinc-900">{user.email}</span>. Stock management and sales KPIs are restricted to authorized canteen managers.
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => signInWithGoogle()}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>Switch Google Account</span>
+            </button>
+            <Link
+              href="/table/table-1"
+              className="inline-flex min-h-[44px] items-center rounded-xl border border-zinc-300 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-50"
+            >
+              Go to Table 1 Ordering
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
@@ -256,6 +338,7 @@ export function AdminDashboardClient({
                 <input
                   id="dish-name"
                   type="text"
+                  maxLength={BLUEPRINT_LIMITS.NAME_MAX}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Aloo Paratha & Curd"
@@ -270,6 +353,7 @@ export function AdminDashboardClient({
                 <textarea
                   id="dish-desc"
                   rows={2}
+                  maxLength={BLUEPRINT_LIMITS.DESCRIPTION_MAX}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Served with white butter and mango pickle"
@@ -286,6 +370,7 @@ export function AdminDashboardClient({
                     id="dish-price"
                     type="number"
                     min="1"
+                    max={BLUEPRINT_LIMITS.MAX_PRICE}
                     step="1"
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
@@ -301,7 +386,7 @@ export function AdminDashboardClient({
                     id="dish-prep"
                     type="number"
                     min="1"
-                    max="120"
+                    max={BLUEPRINT_LIMITS.MAX_PREP_MINS}
                     value={prepTimeMins}
                     onChange={(e) => setPrepTimeMins(e.target.value)}
                     className="font-mono mt-1.5 min-h-[44px] w-full rounded-xl border border-zinc-200 px-3.5 text-sm text-zinc-900 focus:border-orange-700 focus:outline-none focus:ring-2 focus:ring-orange-700/20"
