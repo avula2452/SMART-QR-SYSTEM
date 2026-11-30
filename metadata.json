@@ -1,0 +1,8 @@
+{
+  "name": "Remix Smart QR Canteen Ordering",
+  "description": "Smart QR table ordering, live kitchen display system (KDS), and manager QR hub for modern Indian canteens and cafes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
